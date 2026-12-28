@@ -32,15 +32,15 @@ import (
 )
 
 type fifo struct {
-	flag        int
-	opened      chan struct{}
-	closed      chan struct{}
-	closing     chan struct{}
-	err         error
-	file        *os.File
-	closingOnce sync.Once // close has been called
-	closedOnce  sync.Once // fifo is closed
-	handle      *handle
+	flag       int
+	opened     chan struct{}
+	closed     chan struct{}
+	closing    chan struct{}
+	err        error
+	file       *os.File
+	closedOnce sync.Once  // fifo is closed
+	closeMu    sync.Mutex // serializes Close()
+	handle     *handle
 
 	// readClosing is set by Close before it interrupts a blocked Read (see
 	// interruptRead); a Read returning after that drops what it read.
@@ -239,11 +239,17 @@ func (f *fifo) Write(b []byte) (int, error) {
 // Close the fifo. Next reads/writes will error. This method can also be used
 // before open(2) has returned and fifo was never opened.
 func (f *fifo) Close() (retErr error) {
-	for {
-		if f == nil {
-			return
-		}
+	if f == nil {
+		return
+	}
+	// Close may be called concurrently, e.g. by the context goroutine and by
+	// the owner of the fifo. Serialize callers so that once one call has
+	// finished closing the handle, a slower caller cannot reverse-open
+	// /proc/self/fd/<n> after fd <n> has been reused by another file.
+	f.closeMu.Lock()
+	defer f.closeMu.Unlock()
 
+	for {
 		select {
 		case <-f.closed:
 			f.handle.Close()
@@ -268,16 +274,16 @@ func (f *fifo) Close() (retErr error) {
 					runtime.Gosched()
 					break
 				}
-				f.closingOnce.Do(func() {
+				select {
+				case <-f.closing:
+				default:
 					close(f.closing)
-				})
+				}
 				reverseMode := syscall.O_WRONLY
 				if f.flag&syscall.O_WRONLY > 0 {
 					reverseMode = syscall.O_RDONLY
 				}
 				fn, err := f.handle.Path()
-				// if Close() is called concurrently(shouldn't) it may cause error
-				// because handle is closed
 				select {
 				case <-f.closed:
 				default:
